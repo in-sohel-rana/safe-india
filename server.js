@@ -9,6 +9,7 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { Server } = require("socket.io");
+const db = require("./config/database");
 
 const OPERATOR_USERNAME = process.env.OPERATOR_USERNAME || "";
 const OPERATOR_PASSWORD_HASH = process.env.OPERATOR_PASSWORD_HASH || "";
@@ -66,7 +67,10 @@ io.on("connection", socket => {
   const timeout = setTimeout(() => socket.disconnect(true), Math.max(0, new Date(expiresAt).getTime() - Date.now()));
   socket.on("disconnect", () => clearTimeout(timeout));
 });
-const API_KEY = process.env.DEVICE_API_KEY || "dev-only-change-me";
+const API_KEY = process.env.DEVICE_API_KEY || "";
+if (!API_KEY || API_KEY === "dev-only-change-me") {
+  throw new Error("Configure a strong DEVICE_API_KEY in .env before starting Safe India API.");
+}
 const TWOFACTOR_API_KEY = process.env.TWOFACTOR_API_KEY || "";
 const TWOFACTOR_SMS_URL = process.env.TWOFACTOR_SMS_URL || "https://2factor.in/API/V1/SMS/SEND";
 const TWOFACTOR_SENDER_ID = process.env.TWOFACTOR_SENDER_ID || "";
@@ -78,7 +82,6 @@ app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json({ limit: "1mb" }));
 app.use(sessionMiddleware);
 
-const incidents = new Map(); // Demo persistence: memory only. Use a database before production.
 const loginAttempts = new Map();
 const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
@@ -105,6 +108,55 @@ function deviceAuth(req, res, next) {
 function safeIncident(i) {
   return { ...i, media: i.media.map(m => ({ ...m, url: `/uploads/${encodeURIComponent(m.filename)}` })) };
 }
+
+function asIso(value) {
+  return value ? new Date(value).toISOString() : null;
+}
+
+async function addIncidentEvent(connection, incidentId, eventType, actorType = "system", actorId = null, details = null) {
+  await connection.execute(
+    `INSERT INTO incident_events (incident_id, event_type, actor_type, actor_id, details)
+     VALUES (?, ?, ?, ?, ?)`,
+    [incidentId, eventType, actorType, actorId, details == null ? null : JSON.stringify(details)]
+  );
+}
+
+async function getIncident(id, connection = db) {
+  const [rows] = await connection.execute("SELECT * FROM incidents WHERE id = ? LIMIT 1", [id]);
+  if (!rows.length) return null;
+  const row = rows[0];
+  const [contactRows] = await connection.execute(
+    "SELECT name, phone, verified FROM incident_trusted_contacts WHERE incident_id = ? ORDER BY id ASC", [id]
+  );
+  const [locationRows] = await connection.execute(
+    "SELECT latitude, longitude, accuracy, address, recorded_at FROM incident_locations WHERE incident_id = ? ORDER BY recorded_at ASC, id ASC", [id]
+  );
+  const [mediaRows] = await connection.execute(
+    "SELECT id, filename, original_name, mime_type, size_bytes, uploaded_at FROM incident_media WHERE incident_id = ? ORDER BY uploaded_at ASC, id ASC", [id]
+  );
+  const [smsRows] = await connection.execute(
+    "SELECT phone, status, http_status, provider_response, error_message, sent_at FROM notification_logs WHERE incident_id = ? ORDER BY sent_at ASC, id ASC", [id]
+  );
+  return {
+    id: row.id,
+    name: row.name,
+    phone: row.phone,
+    latitude: Number(row.latitude),
+    longitude: Number(row.longitude),
+    accuracy: row.accuracy == null ? null : Number(row.accuracy),
+    address: row.address || "",
+    triggerType: row.trigger_type,
+    status: row.status,
+    createdAt: asIso(row.created_at),
+    updatedAt: asIso(row.updated_at),
+    acknowledgedAt: asIso(row.acknowledged_at),
+    closedAt: asIso(row.closed_at),
+    trustedContacts: contactRows.map(c => ({ name: c.name, phone: c.phone, verified: Boolean(c.verified) })),
+    locations: locationRows.map(l => ({ latitude: Number(l.latitude), longitude: Number(l.longitude), accuracy: l.accuracy == null ? null : Number(l.accuracy), address: l.address || "", recordedAt: asIso(l.recorded_at) })),
+    media: mediaRows.map(m => ({ id: m.id, filename: m.filename, originalName: m.original_name, mimeType: m.mime_type, size: Number(m.size_bytes), uploadedAt: asIso(m.uploaded_at) })),
+    sms: smsRows.map(n => ({ phone: n.phone, status: n.status, httpStatus: n.http_status, providerResponse: n.provider_response, error: n.error_message || undefined, sentAt: asIso(n.sent_at) }))
+  };
+}
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
@@ -122,7 +174,15 @@ const upload = multer({
   }
 });
 
-app.get("/api/health", (_req, res) => res.json({ ok: true, service: "Safe India API", mode: "demo", time: new Date().toISOString() }));
+app.get("/api/health", async (_req, res) => {
+  try {
+    await db.query("SELECT 1");
+    res.json({ ok: true, service: "Safe India API", mode: "mysql", database: "connected", time: new Date().toISOString() });
+  } catch (error) {
+    console.error("Database health check failed:", error.message);
+    res.status(503).json({ ok: false, service: "Safe India API", mode: "mysql", database: "disconnected", time: new Date().toISOString() });
+  }
+});
 
 app.get("/api/operator/session", (req, res) => {
   res.set("Cache-Control", "no-store");
@@ -200,7 +260,7 @@ app.post("/api/operator/logout", requireSameOrigin, requireOperator, (req, res) 
 });
 
 // Create a new SOS incident. Coordinates must come from Android location APIs.
-app.post("/api/incidents", deviceAuth, (req, res) => {
+app.post("/api/incidents", deviceAuth, async (req, res) => {
   const { name, phone, latitude, longitude, accuracy, address, triggerType, consent, trustedContacts } = req.body || {};
   const lat = Number(latitude), lng = Number(longitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
@@ -208,117 +268,225 @@ app.post("/api/incidents", deviceAuth, (req, res) => {
   }
   if (consent !== true) return res.status(400).json({ error: "Explicit evidence/location consent must be confirmed by the app" });
   const id = `SI-${new Date().toISOString().slice(0,10).replace(/-/g,"")}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+  const cleanContacts = Array.isArray(trustedContacts) ? trustedContacts
+    .filter(c => c && /^\+?[1-9]\d{7,14}$/.test(String(c.phone || "")) && c.verified === true)
+    .slice(0, 5).map(c => ({ name: String(c.name || "Trusted contact").slice(0,80), phone: String(c.phone), verified: true })) : [];
   const incident = {
     id, name: String(name || "Unknown user").slice(0,100), phone: String(phone || "").slice(0,30),
     latitude: lat, longitude: lng, accuracy: Number(accuracy) || null,
-    address: String(address || "").slice(0,300), triggerType: String(triggerType || "manual").slice(0,30),
-    trustedContacts: Array.isArray(trustedContacts) ? trustedContacts
-      .filter(c => c && /^\+?[1-9]\d{7,14}$/.test(String(c.phone || "")) && c.verified === true)
-      .slice(0, 5).map(c => ({ name: String(c.name || "Trusted contact").slice(0,80), phone: String(c.phone), verified: true })) : [],
-    status: "active", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), media: [], sms: []
+    address: String(address || "").slice(0,300), triggerType: String(triggerType || "manual").slice(0,30)
   };
-  incidents.set(id, incident);
-  io.emit("incident:created", safeIncident(incident));
-  res.status(201).json({ incident: safeIncident(incident) });
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.execute(
+      `INSERT INTO incidents (id, name, phone, latitude, longitude, accuracy, address, trigger_type, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+      [incident.id, incident.name, incident.phone, incident.latitude, incident.longitude, incident.accuracy, incident.address, incident.triggerType]
+    );
+    for (const contact of cleanContacts) {
+      await connection.execute(
+        "INSERT INTO incident_trusted_contacts (incident_id, name, phone, verified) VALUES (?, ?, ?, 1)",
+        [id, contact.name, contact.phone]
+      );
+    }
+    await connection.execute(
+      "INSERT INTO incident_locations (incident_id, latitude, longitude, accuracy, address) VALUES (?, ?, ?, ?, ?)",
+      [id, lat, lng, incident.accuracy, incident.address]
+    );
+    await addIncidentEvent(connection, id, "incident_created", "device", null, { triggerType: incident.triggerType, consent: true });
+    await connection.commit();
+    const saved = await getIncident(id);
+    io.emit("incident:created", safeIncident(saved));
+    res.status(201).json({ incident: safeIncident(saved) });
+  } catch (error) {
+    await connection.rollback();
+    console.error("Incident creation failed:", error.message);
+    res.status(500).json({ error: "Could not create incident" });
+  } finally {
+    connection.release();
+  }
 });
 
 
 // Send SOS SMS only to contacts the user previously verified and opted in.
 app.post("/api/incidents/:id/notify-contacts", deviceAuth, async (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) return res.status(404).json({ error: "Incident not found" });
-  if (!TWOFACTOR_API_KEY || !TWOFACTOR_SENDER_ID || !TWOFACTOR_TEMPLATE_ID)
-    return res.status(503).json({ error: "Configure 2Factor API key, approved sender ID and DLT template ID" });
-  const contacts = item.trustedContacts || [];
-  if (!contacts.length) return res.status(400).json({ error: "No verified trusted contacts registered" });
+  try {
+    const item = await getIncident(req.params.id);
+    if (!item) return res.status(404).json({ error: "Incident not found" });
+    if (!TWOFACTOR_API_KEY || !TWOFACTOR_SENDER_ID || !TWOFACTOR_TEMPLATE_ID)
+      return res.status(503).json({ error: "Configure 2Factor API key, approved sender ID and DLT template ID" });
+    const contacts = item.trustedContacts || [];
+    if (!contacts.length) return res.status(400).json({ error: "No verified trusted contacts registered" });
 
-  const mapUrl = `https://www.google.com/maps?q=${item.latitude},${item.longitude}`;
-  const message = `SAFE INDIA SOS: ${item.name} may need help. Last known location: ${mapUrl}. Incident: ${item.id}. If safe, contact them and call local emergency services.`;
-  const results = [];
-  for (const contact of contacts) {
-    try {
-      const payload = {
-        to: contact.phone,
-        message,
-        template_id: TWOFACTOR_TEMPLATE_ID,
-        sender_id: TWOFACTOR_SENDER_ID
-      };
-      const response = await fetch(TWOFACTOR_SMS_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-API-Key": TWOFACTOR_API_KEY },
-        body: JSON.stringify(payload)
-      });
-      const raw = await response.text();
-      let provider;
-      try { provider = JSON.parse(raw); } catch { provider = { raw: raw.slice(0, 500) }; }
-      const ok = response.ok && !/^(failed|error)$/i.test(String(provider.status || ""));
-      const result = { phone: contact.phone, status: ok ? "submitted" : "failed", httpStatus: response.status, providerResponse: provider };
+    const mapUrl = `https://www.google.com/maps?q=${item.latitude},${item.longitude}`;
+    const message = `SAFE INDIA SOS: ${item.name} may need help. Last known location: ${mapUrl}. Incident: ${item.id}. If safe, contact them and call local emergency services.`;
+    const results = [];
+    for (const contact of contacts) {
+      let result;
+      try {
+        const payload = { to: contact.phone, message, template_id: TWOFACTOR_TEMPLATE_ID, sender_id: TWOFACTOR_SENDER_ID };
+        const response = await fetch(TWOFACTOR_SMS_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-API-Key": TWOFACTOR_API_KEY },
+          body: JSON.stringify(payload)
+        });
+        const raw = await response.text();
+        let provider;
+        try { provider = JSON.parse(raw); } catch { provider = { raw: raw.slice(0, 500) }; }
+        const ok = response.ok && !/^(failed|error)$/i.test(String(provider.status || ""));
+        result = { phone: contact.phone, status: ok ? "submitted" : "failed", httpStatus: response.status, providerResponse: provider };
+      } catch (error) {
+        result = { phone: contact.phone, status: "failed", error: error.message };
+      }
       results.push(result);
-      item.sms.push({ ...result, sentAt: new Date().toISOString() });
-    } catch (error) {
-      const result = { phone: contact.phone, status: "failed", error: error.message };
-      results.push(result);
-      item.sms.push({ ...result, sentAt: new Date().toISOString() });
+      await db.execute(
+        `INSERT INTO notification_logs (incident_id, phone, status, http_status, provider_response, error_message)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [item.id, result.phone, result.status, result.httpStatus || null,
+          result.providerResponse == null ? null : JSON.stringify(result.providerResponse), result.error || null]
+      );
     }
+    await db.execute("UPDATE incidents SET updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?", [item.id]);
+    await db.execute(
+      "INSERT INTO incident_events (incident_id, event_type, actor_type, details) VALUES (?, 'contacts_notified', 'device', ?)",
+      [item.id, JSON.stringify({ count: results.length, submitted: results.filter(r => r.status === "submitted").length, failed: results.filter(r => r.status === "failed").length })]
+    );
+    io.emit("incident:sms", { incidentId: item.id, results });
+    res.json({ incidentId: item.id, results, note: "Submitted is not proof of handset delivery; check provider delivery reports/webhooks." });
+  } catch (error) {
+    console.error("Contact notification failed:", error.message);
+    res.status(500).json({ error: "Could not process contact notifications" });
   }
-  item.updatedAt = new Date().toISOString();
-  io.emit("incident:sms", { incidentId: item.id, results });
-  res.json({ incidentId: item.id, results, note: "Submitted is not proof of handset delivery; check provider delivery reports/webhooks." });
 });
 
-app.get("/api/incidents", requireOperator, (_req, res) => {
-  res.json({ incidents: [...incidents.values()].map(safeIncident).sort((a,b) => b.createdAt.localeCompare(a.createdAt)) });
+app.get("/api/incidents", requireOperator, async (_req, res) => {
+  try {
+    const [rows] = await db.query("SELECT id FROM incidents ORDER BY created_at DESC");
+    const items = await Promise.all(rows.map(row => getIncident(row.id)));
+    res.json({ incidents: items.map(safeIncident) });
+  } catch (error) {
+    console.error("Incident list failed:", error.message);
+    res.status(500).json({ error: "Could not load incidents" });
+  }
 });
-app.get("/api/incidents/:id", requireOperator, (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) return res.status(404).json({ error: "Incident not found" });
-  res.json({ incident: safeIncident(item) });
+app.get("/api/incidents/:id", requireOperator, async (req, res) => {
+  try {
+    const item = await getIncident(req.params.id);
+    if (!item) return res.status(404).json({ error: "Incident not found" });
+    res.json({ incident: safeIncident(item) });
+  } catch (error) {
+    console.error("Incident lookup failed:", error.message);
+    res.status(500).json({ error: "Could not load incident" });
+  }
 });
 
 // Update coordinates periodically while SOS is active.
-app.post("/api/incidents/:id/location", deviceAuth, (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) return res.status(404).json({ error: "Incident not found" });
+app.post("/api/incidents/:id/location", deviceAuth, async (req, res) => {
   const lat = Number(req.body.latitude), lng = Number(req.body.longitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180)
     return res.status(400).json({ error: "Valid latitude and longitude are required" });
-  item.latitude = lat; item.longitude = lng; item.accuracy = Number(req.body.accuracy) || null;
-  item.address = String(req.body.address || item.address || "").slice(0,300);
-  item.updatedAt = new Date().toISOString();
-  io.emit("incident:location", safeIncident(item));
-  res.json({ incident: safeIncident(item) });
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [updated] = await connection.execute(
+      "UPDATE incidents SET latitude = ?, longitude = ?, accuracy = ?, address = COALESCE(?, address), updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?",
+      [lat, lng, Number(req.body.accuracy) || null, req.body.address ? String(req.body.address).slice(0,300) : null, req.params.id]
+    );
+    if (!updated.affectedRows) {
+      await connection.rollback();
+      return res.status(404).json({ error: "Incident not found" });
+    }
+    const [currentRows] = await connection.execute("SELECT address, accuracy FROM incidents WHERE id = ?", [req.params.id]);
+    const current = currentRows[0];
+    await connection.execute(
+      "INSERT INTO incident_locations (incident_id, latitude, longitude, accuracy, address) VALUES (?, ?, ?, ?, ?)",
+      [req.params.id, lat, lng, current.accuracy, current.address]
+    );
+    await addIncidentEvent(connection, req.params.id, "location_updated", "device", null, { latitude: lat, longitude: lng, accuracy: current.accuracy });
+    await connection.commit();
+    const item = await getIncident(req.params.id);
+    io.emit("incident:location", safeIncident(item));
+    res.json({ incident: safeIncident(item) });
+  } catch (error) {
+    await connection.rollback();
+    console.error("Location update failed:", error.message);
+    res.status(500).json({ error: "Could not update incident location" });
+  } finally {
+    connection.release();
+  }
 });
 
 // Upload one recorded audio/video file. This is evidence upload, not a live WebRTC stream.
-app.post("/api/incidents/:id/media", deviceAuth, upload.single("file"), (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) {
-    if (req.file) fs.unlinkSync(req.file.path);
-    return res.status(404).json({ error: "Incident not found" });
-  }
+app.post("/api/incidents/:id/media", deviceAuth, upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "Upload field must be named 'file'" });
-  const media = {
-    id: crypto.randomUUID(), filename: req.file.filename, originalName: path.basename(req.file.originalname),
-    mimeType: req.file.mimetype, size: req.file.size, uploadedAt: new Date().toISOString()
-  };
-  item.media.push(media); item.updatedAt = new Date().toISOString();
-  io.emit("incident:media", { incidentId: item.id, media: { ...media, url: `/uploads/${encodeURIComponent(media.filename)}` } });
-  res.status(201).json({ media: { ...media, url: `/uploads/${encodeURIComponent(media.filename)}` } });
+  try {
+    const [rows] = await db.execute("SELECT id FROM incidents WHERE id = ? LIMIT 1", [req.params.id]);
+    if (!rows.length) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(404).json({ error: "Incident not found" });
+    }
+    const media = {
+      id: crypto.randomUUID(), filename: req.file.filename, originalName: path.basename(req.file.originalname),
+      mimeType: req.file.mimetype, size: req.file.size, uploadedAt: new Date().toISOString()
+    };
+    await db.execute(
+      `INSERT INTO incident_media (id, incident_id, filename, original_name, mime_type, size_bytes)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [media.id, req.params.id, media.filename, media.originalName, media.mimeType, media.size]
+    );
+    await db.execute("UPDATE incidents SET updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?", [req.params.id]);
+    await db.execute(
+      "INSERT INTO incident_events (incident_id, event_type, actor_type, details) VALUES (?, 'media_uploaded', 'device', ?)",
+      [req.params.id, JSON.stringify({ mediaId: media.id, mimeType: media.mimeType, size: media.size })]
+    );
+    const responseMedia = { ...media, url: `/uploads/${encodeURIComponent(media.filename)}` };
+    io.emit("incident:media", { incidentId: req.params.id, media: responseMedia });
+    res.status(201).json({ media: responseMedia });
+  } catch (error) {
+    fs.unlink(req.file.path, () => {});
+    console.error("Media metadata save failed:", error.message);
+    res.status(500).json({ error: "Could not save media metadata" });
+  }
 });
 
-app.post("/api/incidents/:id/acknowledge", requireSameOrigin, requireOperator, (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) return res.status(404).json({ error: "Incident not found" });
-  item.status = "acknowledged"; item.acknowledgedAt = new Date().toISOString();
-  io.emit("incident:updated", safeIncident(item));
-  res.json({ incident: safeIncident(item) });
+app.post("/api/incidents/:id/acknowledge", requireSameOrigin, requireOperator, async (req, res) => {
+  try {
+    const [result] = await db.execute(
+      "UPDATE incidents SET status = 'acknowledged', acknowledged_at = CURRENT_TIMESTAMP(3), updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?",
+      [req.params.id]
+    );
+    if (!result.affectedRows) return res.status(404).json({ error: "Incident not found" });
+    await db.execute(
+      "INSERT INTO incident_events (incident_id, event_type, actor_type, actor_id) VALUES (?, 'incident_acknowledged', 'operator', ?)",
+      [req.params.id, req.session.operator.username]
+    );
+    const item = await getIncident(req.params.id);
+    io.emit("incident:updated", safeIncident(item));
+    res.json({ incident: safeIncident(item) });
+  } catch (error) {
+    console.error("Incident acknowledge failed:", error.message);
+    res.status(500).json({ error: "Could not acknowledge incident" });
+  }
 });
-app.post("/api/incidents/:id/close", requireSameOrigin, requireOperator, (req, res) => {
-  const item = incidents.get(req.params.id);
-  if (!item) return res.status(404).json({ error: "Incident not found" });
-  item.status = "closed"; item.closedAt = new Date().toISOString();
-  io.emit("incident:updated", safeIncident(item));
-  res.json({ incident: safeIncident(item) });
+app.post("/api/incidents/:id/close", requireSameOrigin, requireOperator, async (req, res) => {
+  try {
+    const [result] = await db.execute(
+      "UPDATE incidents SET status = 'closed', closed_at = CURRENT_TIMESTAMP(3), updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?",
+      [req.params.id]
+    );
+    if (!result.affectedRows) return res.status(404).json({ error: "Incident not found" });
+    await db.execute(
+      "INSERT INTO incident_events (incident_id, event_type, actor_type, actor_id) VALUES (?, 'incident_closed', 'operator', ?)",
+      [req.params.id, req.session.operator.username]
+    );
+    const item = await getIncident(req.params.id);
+    io.emit("incident:updated", safeIncident(item));
+    res.json({ incident: safeIncident(item) });
+  } catch (error) {
+    console.error("Incident close failed:", error.message);
+    res.status(500).json({ error: "Could not close incident" });
+  }
 });
 
 app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found" }));
@@ -341,6 +509,24 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ error: err.message || "Request failed" });
 });
 
-server.listen(PORT, process.env.HOST || "0.0.0.0", () => {
-  console.log(`Safe India API listening on http://localhost:${PORT}`);
+async function startServer() {
+  await db.query("SELECT 1");
+  server.listen(PORT, process.env.HOST || "0.0.0.0", () => {
+    console.log(`Safe India API listening on http://localhost:${PORT} (MySQL connected)`);
+  });
+}
+
+startServer().catch(error => {
+  console.error("Safe India API could not start because MySQL is unavailable:", error.message);
+  process.exit(1);
 });
+
+async function shutdown(signal) {
+  console.log(`${signal} received; shutting down Safe India API`);
+  server.close(async () => {
+    try { await db.end(); } catch (error) { console.error("Database pool shutdown failed:", error.message); }
+    process.exit(0);
+  });
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));

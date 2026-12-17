@@ -1,15 +1,209 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Safe India Response Dashboard</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>
-*{box-sizing:border-box}body{margin:0;background:#f3f6fb;color:#17213b;font:14px system-ui,Arial}header{background:#101b3b;color:white;padding:17px 22px;font-weight:800;font-size:18px;display:flex;justify-content:space-between}.wrap{padding:14px;max-width:1600px;margin:auto}.bar{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}h1{font-size:20px;margin:0}.muted{font-size:11px;color:#68738b}button{border:0;padding:10px 13px;border-radius:8px;font-weight:700;cursor:pointer}.demo{background:#e53955;color:#fff}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:12px}.stat,.card{background:white;border:1px solid #e5eaf2;border-radius:12px;overflow:hidden}.stat{padding:12px}.stat small{display:block;color:#68738b}.stat b{font-size:22px}.grid{display:grid;grid-template-columns:1.5fr 1fr;gap:12px}.head{padding:12px 14px;border-bottom:1px solid #e5eaf2;font-weight:700}#map{height:72vh;min-height:480px}.pad{padding:13px}.incident{border:1px solid #e8edf4;border-radius:9px;padding:10px;margin:8px 0;cursor:pointer}.incident:hover{background:#f7f9fc}.pill{font-size:10px;border-radius:20px;background:#fff0f1;color:#d52d49;padding:4px 7px}.detail{line-height:1.7;font-size:12px}.media{display:block;max-width:100%;width:100%;max-height:250px;margin:8px 0;background:#101b3b;border-radius:8px}.empty{color:#7b8498;font-size:12px;padding:18px 0}.smallbtn{background:#eaf3ff;color:#1757a6;margin:4px 4px 4px 0}.warning{font-size:10px;color:#8a5360;line-height:1.5}@media(max-width:850px){.grid{grid-template-columns:1fr}#map{height:55vh}.stats{grid-template-columns:repeat(3,1fr)}}
-</style></head><body><header><span>🛡 SAFE INDIA · Response Centre</span><span style="font-size:11px;color:#b8c8e8">API CONNECTED DASHBOARD</span></header><main class="wrap"><div class="bar"><div><h1>Emergency Monitoring</h1><div class="muted" id="conn">Connecting to API…</div></div><button class="demo" id="demo">Simulate sample SOS</button></div><div class="stats"><div class="stat"><small>Incidents loaded</small><b id="count">0</b></div><div class="stat"><small>Active</small><b id="active">0</b></div><div class="stat"><small>Media files</small><b id="mediaCount">0</b></div></div><div class="grid"><section class="card"><div class="head">Live incident map · click a pin to inspect</div><div id="map"></div></section><aside class="card"><div class="head">Incident list & details</div><div class="pad"><div id="list" class="empty">No incidents received.</div><div id="detail" class="empty">Select an incident pin or list item.</div></div></aside></div><p class="warning">Controlled prototype only. Real location is taken from the Android app's submitted GPS coordinates. Media shown here is uploaded evidence, not a live camera stream. All dashboard access and media URLs must be secured before deployment.</p></main><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src="/socket.io/socket.io.js"></script><script>
-const map=L.map('map').setView([23.6686,87.6963],8);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'}).addTo(map);const markers=new Map(),items=new Map();let selected=null;
-const $=id=>document.getElementById(id);function mediaHtml(m){const u=m.url.startsWith('http')?m.url:location.origin+m.url;return m.mimeType.startsWith('video/')?`<video class="media" controls src="${u}"></video>`:`<audio class="media" controls src="${u}"></audio>`}
-function render(){const arr=[...items.values()].sort((a,b)=>b.createdAt.localeCompare(a.createdAt));$('count').textContent=arr.length;$('active').textContent=arr.filter(x=>x.status!=='closed').length;$('mediaCount').textContent=arr.reduce((n,x)=>n+x.media.length,0);$('list').innerHTML=arr.length?arr.map(x=>`<div class="incident" data-id="${x.id}"><b>${escapeHtml(x.name)}</b> <span class="pill">${escapeHtml(x.status)}</span><div class="muted">${escapeHtml(x.id)} · ${new Date(x.createdAt).toLocaleString()}</div></div>`).join(''):'<div class="empty">No incidents received yet. Activate SOS in the Android app.</div>';document.querySelectorAll('.incident').forEach(n=>n.onclick=()=>select(n.dataset.id));if(selected&&items.has(selected))showDetail(items.get(selected))}
-function escapeHtml(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function upsert(x){items.set(x.id,x);const ll=[x.latitude,x.longitude];if(markers.has(x.id))markers.get(x.id).setLatLng(ll);else{const m=L.marker(ll).addTo(map).bindPopup(`<b>SAFE INDIA SOS</b><br>${escapeHtml(x.name)}<br>${escapeHtml(x.id)}`);m.on('click',()=>select(x.id));markers.set(x.id,m)}render()}
-function select(id){selected=id;const x=items.get(id);if(!x)return;map.flyTo([x.latitude,x.longitude],16);markers.get(id)?.openPopup();showDetail(x)}
-function showDetail(x){const media=x.media||[];$('detail').innerHTML=`<h3>${escapeHtml(x.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(x.id)}<br><b>Phone:</b> ${escapeHtml(x.phone||'Not supplied')}<br><b>Trigger:</b> ${escapeHtml(x.triggerType)}<br><b>Status:</b> ${escapeHtml(x.status)}<br><b>Coordinates:</b> ${Number(x.latitude).toFixed(6)}, ${Number(x.longitude).toFixed(6)}<br><b>Accuracy:</b> ${x.accuracy??'Unknown'} m<br><b>Address:</b> ${escapeHtml(x.address||'Address not supplied')}<br><b>Updated:</b> ${new Date(x.updatedAt).toLocaleString()}</div><button class="smallbtn" onclick="action('${x.id}','acknowledge')">Acknowledge</button><button class="smallbtn" onclick="action('${x.id}','close')">Close incident</button><h4>Trusted-contact SMS (${(x.sms||[]).length})</h4>${(x.sms||[]).map(s=>`<div class="muted">${escapeHtml(s.phone)} · ${escapeHtml(s.status)}</div>`).join("")||'<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length?media.map(mediaHtml).join(''):'<div class="empty">No evidence uploaded yet.</div>'}`}
-window.action=async(id,act)=>{try{const r=await fetch(`/api/incidents/${id}/${act}`,{method:'POST'});if(!r.ok)throw Error(await r.text());const j=await r.json();upsert(j.incident)}catch(e){alert('Action failed: '+e.message)}};
-async function load(){try{const r=await fetch('/api/incidents');if(!r.ok)throw Error('API returned '+r.status);const j=await r.json();j.incidents.forEach(upsert);$('conn').textContent='API connected · waiting for Android SOS events'}catch(e){$('conn').textContent='API connection failed: '+e.message}}
-const socket=io();socket.on('connect',()=>$('conn').textContent='Realtime connection active · waiting for SOS');socket.on('incident:created',upsert);socket.on('incident:location',upsert);socket.on('incident:updated',upsert);socket.on('incident:media',async e=>{const r=await fetch('/api/incidents/'+e.incidentId);if(r.ok)upsert((await r.json()).incident)});
-$('demo').onclick=async()=>{alert('The sample trigger endpoint is intentionally not exposed. Trigger a real test from the Android app, or add a protected demo endpoint for your exhibition environment.')};load();
-</script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Safe India Response Dashboard</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f3f6fb; color: #17213b; font: 14px system-ui, Arial, sans-serif; }
+    header { display: flex; justify-content: space-between; padding: 17px 22px; background: #101b3b; color: white; font-size: 18px; font-weight: 800; }
+    .wrap { max-width: 1600px; margin: auto; padding: 14px; }
+    .bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+    h1 { margin: 0; font-size: 20px; }
+    .muted { color: #68738b; font-size: 11px; }
+    button { border: 0; padding: 10px 13px; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    .logout { background: #e53955; color: white; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; margin-bottom: 12px; }
+    .stat, .card { overflow: hidden; border: 1px solid #e5eaf2; border-radius: 12px; background: white; }
+    .stat { padding: 12px; }
+    .stat small { display: block; color: #68738b; }
+    .stat b { font-size: 22px; }
+    .grid { display: grid; grid-template-columns: 1.5fr 1fr; gap: 12px; }
+    .head { padding: 12px 14px; border-bottom: 1px solid #e5eaf2; font-weight: 700; }
+    #map { height: 72vh; min-height: 480px; }
+    .pad { padding: 13px; }
+    .incident { margin: 8px 0; padding: 10px; border: 1px solid #e8edf4; border-radius: 9px; cursor: pointer; }
+    .incident:hover { background: #f7f9fc; }
+    .pill { padding: 4px 7px; border-radius: 20px; background: #fff0f1; color: #d52d49; font-size: 10px; }
+    .detail { font-size: 12px; line-height: 1.7; }
+    .media { display: block; width: 100%; max-width: 100%; max-height: 250px; margin: 8px 0; border-radius: 8px; background: #101b3b; }
+    .empty { padding: 18px 0; color: #7b8498; font-size: 12px; }
+    .smallbtn { margin: 4px 4px 4px 0; background: #eaf3ff; color: #1757a6; }
+    .warning { color: #8a5360; font-size: 10px; line-height: 1.5; }
+    @media (max-width: 850px) {
+      .grid { grid-template-columns: 1fr; }
+      #map { height: 55vh; }
+      .stats { grid-template-columns: repeat(3, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span>🛡 SAFE INDIA · Response Centre</span>
+    <span id="headerStatus" class="muted" style="color:#b8c8e8">OPERATOR SIGNED IN</span>
+  </header>
+  <main class="wrap">
+    <div class="bar">
+      <div>
+        <h1>Emergency Monitoring</h1>
+        <div class="muted" id="conn">Connecting to API…</div>
+      </div>
+      <button class="logout" id="logout" type="button">Sign out</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><small>Incidents loaded</small><b id="count">0</b></div>
+      <div class="stat"><small>Active</small><b id="active">0</b></div>
+      <div class="stat"><small>Media files</small><b id="mediaCount">0</b></div>
+    </div>
+    <div class="grid">
+      <section class="card">
+        <div class="head">Live incident map · click a pin to inspect</div>
+        <div id="map"></div>
+      </section>
+      <aside class="card">
+        <div class="head">Incident list &amp; details</div>
+        <div class="pad">
+          <div id="list" class="empty">No incidents received.</div>
+          <div id="detail" class="empty">Select an incident pin or list item.</div>
+        </div>
+      </aside>
+    </div>
+    <p class="warning">Controlled prototype only. Real location is taken from the Android app's submitted GPS coordinates. Media shown here is uploaded evidence, not a live camera stream. All dashboard access and media URLs must be secured before deployment.</p>
+  </main>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const map = L.map("map").setView([23.6686, 87.6963], 8);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+    }).addTo(map);
+    const markers = new Map();
+    const items = new Map();
+    let selected = null;
+    const socket = io();
+
+    function escapeHtml(value) {
+      return String(value || "").replace(/[&<>"']/g, character => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[character]));
+    }
+
+    function mediaHtml(media) {
+      const url = media.url.startsWith("http") ? media.url : location.origin + media.url;
+      return media.mimeType.startsWith("video/")
+        ? `<video class="media" controls src="${url}"></video>`
+        : `<audio class="media" controls src="${url}"></audio>`;
+    }
+
+    function render() {
+      const incidents = [...items.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      $("count").textContent = incidents.length;
+      $("active").textContent = incidents.filter(item => item.status !== "closed").length;
+      $("mediaCount").textContent = incidents.reduce((count, item) => count + item.media.length, 0);
+      $("list").innerHTML = incidents.length
+        ? incidents.map(item => `<div class="incident" data-id="${item.id}"><b>${escapeHtml(item.name)}</b> <span class="pill">${escapeHtml(item.status)}</span><div class="muted">${escapeHtml(item.id)} · ${new Date(item.createdAt).toLocaleString()}</div></div>`).join("")
+        : '<div class="empty">No incidents received yet. Activate SOS in the Android app.</div>';
+      document.querySelectorAll(".incident").forEach(element => {
+        element.onclick = () => select(element.dataset.id);
+      });
+      if (selected && items.has(selected)) showDetail(items.get(selected));
+    }
+
+    function upsert(incident) {
+      items.set(incident.id, incident);
+      const coordinates = [incident.latitude, incident.longitude];
+      if (markers.has(incident.id)) {
+        markers.get(incident.id).setLatLng(coordinates);
+      } else {
+        const marker = L.marker(coordinates).addTo(map).bindPopup(
+          `<b>SAFE INDIA SOS</b><br>${escapeHtml(incident.name)}<br>${escapeHtml(incident.id)}`
+        );
+        marker.on("click", () => select(incident.id));
+        markers.set(incident.id, marker);
+      }
+      render();
+    }
+
+    function select(id) {
+      selected = id;
+      const incident = items.get(id);
+      if (!incident) return;
+      map.flyTo([incident.latitude, incident.longitude], 16);
+      markers.get(id)?.openPopup();
+      showDetail(incident);
+    }
+
+    function showDetail(incident) {
+      const media = incident.media || [];
+      $("detail").innerHTML = `<h3>${escapeHtml(incident.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(incident.id)}<br><b>Phone:</b> ${escapeHtml(incident.phone || "Not supplied")}<br><b>Trigger:</b> ${escapeHtml(incident.triggerType)}<br><b>Status:</b> ${escapeHtml(incident.status)}<br><b>Coordinates:</b> ${Number(incident.latitude).toFixed(6)}, ${Number(incident.longitude).toFixed(6)}<br><b>Accuracy:</b> ${incident.accuracy ?? "Unknown"} m<br><b>Address:</b> ${escapeHtml(incident.address || "Address not supplied")}<br><b>Updated:</b> ${new Date(incident.updatedAt).toLocaleString()}</div><button class="smallbtn" onclick="action('${incident.id}','acknowledge')">Acknowledge</button><button class="smallbtn" onclick="action('${incident.id}','close')">Close incident</button><h4>Trusted-contact SMS (${(incident.sms || []).length})</h4>${(incident.sms || []).map(sms => `<div class="muted">${escapeHtml(sms.phone)} · ${escapeHtml(sms.status)}</div>`).join("") || '<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length ? media.map(mediaHtml).join("") : '<div class="empty">No evidence uploaded yet.</div>'}`;
+    }
+
+    function redirectToLoginIfUnauthorized(response) {
+      if (response.status !== 401) return false;
+      window.location.replace("/");
+      return true;
+    }
+
+    window.action = async (id, actionName) => {
+      try {
+        const response = await fetch(`/api/incidents/${id}/${actionName}`, { method: "POST" });
+        if (redirectToLoginIfUnauthorized(response)) return;
+        if (!response.ok) throw new Error(await response.text());
+        const result = await response.json();
+        upsert(result.incident);
+      } catch (error) {
+        alert("Action failed: " + error.message);
+      }
+    };
+
+    async function load() {
+      try {
+        const response = await fetch("/api/incidents");
+        if (redirectToLoginIfUnauthorized(response)) return;
+        if (!response.ok) throw new Error("API returned " + response.status);
+        const result = await response.json();
+        result.incidents.forEach(upsert);
+        $("conn").textContent = "API connected · waiting for Android SOS events";
+      } catch (error) {
+        $("conn").textContent = "API connection failed: " + error.message;
+      }
+    }
+
+    socket.on("connect", () => {
+      $("conn").textContent = "Realtime connection active · waiting for SOS";
+    });
+    socket.on("connect_error", error => {
+      if (error.message === "Unauthorized") window.location.replace("/");
+      else $("conn").textContent = "Realtime connection failed: " + error.message;
+    });
+    socket.on("incident:created", upsert);
+    socket.on("incident:location", upsert);
+    socket.on("incident:updated", upsert);
+    socket.on("incident:media", async event => {
+      try {
+        const response = await fetch("/api/incidents/" + event.incidentId);
+        if (redirectToLoginIfUnauthorized(response)) return;
+        if (response.ok) upsert((await response.json()).incident);
+      } catch (error) {
+        $("conn").textContent = "Could not refresh incident: " + error.message;
+      }
+    });
+
+    $("logout").addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/operator/logout", { method: "POST" });
+        if (!response.ok) throw new Error(await response.text());
+        window.location.replace("/");
+      } catch (error) {
+        alert("Sign out failed: " + error.message);
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>

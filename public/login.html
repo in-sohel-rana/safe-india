@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operator Sign In · Safe India</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #f3f6fb; color: #17213b; font: 15px system-ui, Arial, sans-serif; }
+    main { width: min(100%, 400px); padding: 26px; border: 1px solid #e5eaf2; border-radius: 14px; background: white; box-shadow: 0 12px 35px #17213b12; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { margin: 0 0 22px; color: #68738b; font-size: 13px; }
+    label { display: block; margin: 14px 0 6px; font-size: 13px; font-weight: 700; }
+    input { width: 100%; padding: 11px 12px; border: 1px solid #ccd4e1; border-radius: 8px; font: inherit; }
+    button { width: 100%; margin-top: 20px; padding: 12px; border: 0; border-radius: 8px; background: #1757a6; color: white; font: inherit; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .65; cursor: wait; }
+    #error { min-height: 20px; margin-top: 12px; color: #b4233c; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Operator sign in</h1>
+    <p>Sign in to access the Safe India response dashboard.</p>
+    <form id="loginForm">
+      <label for="username">Username</label>
+      <input id="username" name="username" value="admin" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button id="submit" type="submit">Sign in</button>
+      <div id="error" role="alert" aria-live="polite"></div>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById("loginForm");
+    const errorMessage = document.getElementById("error");
+    const submitButton = document.getElementById("submit");
+
+    fetch("/api/operator/session")
+      .then(response => response.json())
+      .then(session => {
+        if (session.authenticated) window.location.replace("/");
+      })
+      .catch(() => {
+        errorMessage.textContent = "Could not connect to the sign-in service.";
+      });
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      errorMessage.textContent = "";
+      submitButton.disabled = true;
+      try {
+        const response = await fetch("/api/operator/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: form.elements.username.value,
+            password: form.elements.password.value
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Sign-in failed.");
+        form.elements.password.value = "";
+        window.location.replace("/");
+      } catch (error) {
+        errorMessage.textContent = error.message || "Sign-in failed.";
+      } finally {
+        submitButton.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

@@ -3,15 +3,65 @@ const express = require("express");
 const http = require("http");
 const cors = require("cors");
 const multer = require("multer");
+const session = require("express-session");
+const bcrypt = require("bcryptjs");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { Server } = require("socket.io");
 
+const OPERATOR_USERNAME = process.env.OPERATOR_USERNAME || "";
+const OPERATOR_PASSWORD_HASH = process.env.OPERATOR_PASSWORD_HASH || "";
+const SESSION_SECRET = process.env.SESSION_SECRET || "";
+if (!OPERATOR_USERNAME || !/^\$2[aby]\$(1[0-4])\$[./A-Za-z0-9]{53}$/.test(OPERATOR_PASSWORD_HASH) || Buffer.byteLength(SESSION_SECRET) < 32) {
+  throw new Error("Configure OPERATOR_USERNAME, a bcrypt OPERATOR_PASSWORD_HASH with cost 10-14, and a SESSION_SECRET of at least 32 bytes.");
+}
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: process.env.CORS_ORIGIN || "*" } });
 const PORT = Number(process.env.PORT || 3000);
+const SESSION_COOKIE_NAME = "safeindia.operator.sid";
+const secureSessionCookie = process.env.SESSION_COOKIE_SECURE !== "false";
+if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
+const sessionMiddleware = session({
+  name: SESSION_COOKIE_NAME,
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    secure: secureSessionCookie,
+    sameSite: "strict",
+    maxAge: 8 * 60 * 60 * 1000
+  }
+});
+io.engine.use(sessionMiddleware);
+function socketHasSameOrigin(socket) {
+  const request = socket.request;
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  const forwardedProtocol = process.env.TRUST_PROXY === "1"
+    ? String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim()
+    : "";
+  const protocol = forwardedProtocol || (request.socket.encrypted ? "https" : "http");
+  if (!origin || !host || !["http", "https"].includes(protocol)) return false;
+  try {
+    return new URL(origin).origin === new URL(`${protocol}://${host}`).origin;
+  } catch {
+    return false;
+  }
+}
+io.use((socket, next) => {
+  if (socketHasSameOrigin(socket) && socket.request.session && socket.request.session.operator) return next();
+  next(new Error("Unauthorized"));
+});
+io.on("connection", socket => {
+  const expiresAt = socket.request.session.cookie.expires;
+  if (!expiresAt) return;
+  const timeout = setTimeout(() => socket.disconnect(true), Math.max(0, new Date(expiresAt).getTime() - Date.now()));
+  socket.on("disconnect", () => clearTimeout(timeout));
+});
 const API_KEY = process.env.DEVICE_API_KEY || "dev-only-change-me";
 const TWOFACTOR_API_KEY = process.env.TWOFACTOR_API_KEY || "";
 const TWOFACTOR_SMS_URL = process.env.TWOFACTOR_SMS_URL || "https://2factor.in/API/V1/SMS/SEND";
@@ -22,9 +72,25 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(cors({ origin: process.env.CORS_ORIGIN || "*" }));
 app.use(express.json({ limit: "1mb" }));
-app.use(express.static(path.join(__dirname, "public")));
+app.use(sessionMiddleware);
 
 const incidents = new Map(); // Demo persistence: memory only. Use a database before production.
+const loginAttempts = new Map();
+const LOGIN_ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 5;
+
+function requireOperator(req, res, next) {
+  res.set("Cache-Control", "no-store");
+  if (!req.session.operator) return res.status(401).json({ error: "Operator sign-in required" });
+  next();
+}
+function requireSameOrigin(req, res, next) {
+  const expectedOrigin = `${req.protocol}://${req.get("host")}`;
+  if (!req.get("origin") || req.get("origin") !== expectedOrigin) {
+    return res.status(403).json({ error: "Request origin is not allowed" });
+  }
+  next();
+}
 function deviceAuth(req, res, next) {
   const supplied = req.header("X-API-Key");
   if (!supplied || supplied !== API_KEY) return res.status(401).json({ error: "Invalid or missing device API key" });
@@ -51,6 +117,72 @@ const upload = multer({
 });
 
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "Safe India API", mode: "demo", time: new Date().toISOString() }));
+
+app.get("/api/operator/session", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({
+    authenticated: Boolean(req.session.operator),
+    username: req.session.operator ? req.session.operator.username : null
+  });
+});
+app.post("/api/operator/login", requireSameOrigin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const now = Date.now();
+  for (const [ip, attempt] of loginAttempts) {
+    if (now - attempt.startedAt >= LOGIN_ATTEMPT_WINDOW_MS) loginAttempts.delete(ip);
+  }
+  const ip = req.ip;
+  let attempt = loginAttempts.get(ip);
+  if (attempt && now - attempt.startedAt >= LOGIN_ATTEMPT_WINDOW_MS) {
+    loginAttempts.delete(ip);
+    attempt = null;
+  }
+  if (attempt && attempt.count >= MAX_LOGIN_ATTEMPTS) {
+    return res.status(429).json({ error: "Too many sign-in attempts. Try again later." });
+  }
+
+  const username = String(req.body.username || "");
+  const password = String(req.body.password || "");
+  try {
+    const passwordMatches = Buffer.byteLength(password, "utf8") <= 72
+      && await bcrypt.compare(password, OPERATOR_PASSWORD_HASH);
+    if (username !== OPERATOR_USERNAME || !passwordMatches) {
+      if (!attempt) attempt = { count: 0, startedAt: now };
+      attempt.count += 1;
+      loginAttempts.set(ip, attempt);
+      return res.status(401).json({ error: "Invalid username or password" });
+    }
+  } catch (error) {
+    console.error("Operator password verification failed:", error.message);
+    return res.status(500).json({ error: "Sign-in is temporarily unavailable" });
+  }
+
+  loginAttempts.delete(ip);
+  req.session.regenerate(error => {
+    if (error) return res.status(500).json({ error: "Could not start operator session" });
+    req.session.operator = { username: OPERATOR_USERNAME };
+    req.session.save(saveError => {
+      if (saveError) return res.status(500).json({ error: "Could not save operator session" });
+      res.json({ authenticated: true, username: OPERATOR_USERNAME });
+    });
+  });
+});
+app.post("/api/operator/logout", requireSameOrigin, requireOperator, (req, res) => {
+  const sessionId = req.sessionID;
+  req.session.destroy(error => {
+    if (error) return res.status(500).json({ error: "Could not end operator session" });
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.request.sessionID === sessionId) socket.disconnect(true);
+    }
+    res.clearCookie(SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      secure: secureSessionCookie,
+      sameSite: "strict",
+      path: "/"
+    });
+    res.status(204).end();
+  });
+});
 
 // Create a new SOS incident. Coordinates must come from Android location APIs.
 app.post("/api/incidents", deviceAuth, (req, res) => {
@@ -119,10 +251,10 @@ app.post("/api/incidents/:id/notify-contacts", deviceAuth, async (req, res) => {
   res.json({ incidentId: item.id, results, note: "Submitted is not proof of handset delivery; check provider delivery reports/webhooks." });
 });
 
-app.get("/api/incidents", (_req, res) => {
+app.get("/api/incidents", requireOperator, (_req, res) => {
   res.json({ incidents: [...incidents.values()].map(safeIncident).sort((a,b) => b.createdAt.localeCompare(a.createdAt)) });
 });
-app.get("/api/incidents/:id", (req, res) => {
+app.get("/api/incidents/:id", requireOperator, (req, res) => {
   const item = incidents.get(req.params.id);
   if (!item) return res.status(404).json({ error: "Incident not found" });
   res.json({ incident: safeIncident(item) });
@@ -159,14 +291,14 @@ app.post("/api/incidents/:id/media", deviceAuth, upload.single("file"), (req, re
   res.status(201).json({ media: { ...media, url: `/uploads/${encodeURIComponent(media.filename)}` } });
 });
 
-app.post("/api/incidents/:id/acknowledge", (req, res) => {
+app.post("/api/incidents/:id/acknowledge", requireSameOrigin, requireOperator, (req, res) => {
   const item = incidents.get(req.params.id);
   if (!item) return res.status(404).json({ error: "Incident not found" });
   item.status = "acknowledged"; item.acknowledgedAt = new Date().toISOString();
   io.emit("incident:updated", safeIncident(item));
   res.json({ incident: safeIncident(item) });
 });
-app.post("/api/incidents/:id/close", (req, res) => {
+app.post("/api/incidents/:id/close", requireSameOrigin, requireOperator, (req, res) => {
   const item = incidents.get(req.params.id);
   if (!item) return res.status(404).json({ error: "Incident not found" });
   item.status = "closed"; item.closedAt = new Date().toISOString();
@@ -174,8 +306,19 @@ app.post("/api/incidents/:id/close", (req, res) => {
   res.json({ incident: safeIncident(item) });
 });
 
-// Demo uploads are served directly. Do not expose this folder publicly in production.
-app.use("/uploads", express.static(UPLOAD_DIR, { fallthrough: false }));
+const PUBLIC_DIR = path.join(__dirname, "public");
+app.get("/", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const page = req.session.operator ? "index.html" : "login.html";
+  res.sendFile(path.join(PUBLIC_DIR, page));
+});
+app.get("/index.html", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!req.session.operator) return res.redirect("/");
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
+});
+app.use(express.static(PUBLIC_DIR, { index: false }));
+app.use("/uploads", requireOperator, express.static(UPLOAD_DIR, { fallthrough: false }));
 app.use((err, _req, res, _next) => {
   const status = err instanceof multer.MulterError ? 413 : 400;
   res.status(status).json({ error: err.message || "Request failed" });

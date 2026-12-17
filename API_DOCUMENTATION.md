@@ -48,6 +48,13 @@ Device write requests:
 
 The shared device API key is suitable only for a closed prototype. Production must use per-user/device authentication, short-lived access tokens, rotation, rate limits, audit logs and role-based access control.
 
+Operator dashboard:
+- Configure `OPERATOR_USERNAME`, a bcrypt `OPERATOR_PASSWORD_HASH`, and a random `SESSION_SECRET` of at least 32 bytes.
+- `POST /api/operator/login` starts an HTTP-only, same-site session; `POST /api/operator/logout` ends it.
+- Dashboard pages, incident reads and actions, uploaded media, and Socket.IO connections require an operator session.
+- Device write routes continue to use `X-API-Key` separately.
+- Sessions are in process memory for this prototype and are cleared on restart. Do not use multiple PM2 workers or treat this as production-ready.
+
 ## 3. REST API endpoints
 
 ### 3.1 Health check
@@ -166,14 +173,14 @@ The trusted contact list must have been verified and stored with the incident. C
 - `GET /api/incidents`
 - `GET /api/incidents/{incidentId}`
 
-The current demo API does not yet have operator authentication on read routes. Do not expose it publicly with real user information.
+Both incident read routes require an authenticated operator session.
 
 ### 3.7 Acknowledge and close
 
 - `POST /api/incidents/{incidentId}/acknowledge`
 - `POST /api/incidents/{incidentId}/close`
 
-These are demonstration dashboard actions. Production must authenticate operators and record their identity and audit trail.
+These dashboard actions require an authenticated operator session. They do not yet provide per-user roles or an audit trail.
 
 ## 4. Real-time dashboard events
 
@@ -269,7 +276,7 @@ Use Android's Fused Location Provider for location. Use CameraX for camera acces
 
 - HTTPS/TLS everywhere beyond isolated local testing.
 - Per-user/device authentication; no shared static key in a distributed app.
-- Role-based dashboard login and short-lived viewer tokens.
+- Multi-user role-based dashboard access, audit trails and short-lived viewer tokens.
 - Private media storage; signed, expiring playback URLs.
 - Encryption in transit and at rest.
 - Consent records, visible recording indicator and stop control.
@@ -296,7 +303,7 @@ Not yet included:
 - LiveKit/WebRTC server deployment.
 - `/live-session` and `/viewer-session` token endpoints.
 - Android Kotlin client implementation.
-- Production database, operator login and secure private object storage.
+- Persistent session and incident stores, operator RBAC/audit trails, and secure private object storage.
 - SMS DLT approval/account-specific payload validation.
 
 **Do not describe the current starter as supporting live video yet.** Live media requires the additional WebRTC work above.

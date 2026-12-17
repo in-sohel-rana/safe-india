@@ -35,13 +35,21 @@
     const errorMessage = document.getElementById("error");
     const submitButton = document.getElementById("submit");
 
+    async function readJson(response, endpoint) {
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.toLowerCase().includes("application/json") && !contentType.toLowerCase().includes("+json")) {
+        throw new Error(`${endpoint} returned HTML instead of JSON. Confirm the latest server.js is deployed and /api requests reach Node.`);
+      }
+      return response.json();
+    }
+
     fetch("/api/operator/session")
-      .then(response => response.json())
+      .then(response => readJson(response, "Operator session API"))
       .then(session => {
         if (session.authenticated) window.location.replace("/");
       })
-      .catch(() => {
-        errorMessage.textContent = "Could not connect to the sign-in service.";
+      .catch(error => {
+        errorMessage.textContent = error.message || "Could not connect to the sign-in service.";
       });
 
     form.addEventListener("submit", async event => {
@@ -57,7 +65,7 @@
             password: form.elements.password.value
           })
         });
-        const result = await response.json();
+        const result = await readJson(response, "Operator login API");
         if (!response.ok) throw new Error(result.error || "Sign-in failed.");
         form.elements.password.value = "";
         window.location.replace("/");

@@ -84,11 +84,19 @@
     let selected = null;
     const socket = io();
 
+    async function readJson(response, endpoint) {
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.toLowerCase().includes("application/json") && !contentType.toLowerCase().includes("+json")) {
+        throw new Error(`${endpoint} returned HTML instead of JSON. Deploy the updated server.js and verify that /api requests reach Node.`);
+      }
+      return response.json();
+    }
+
     async function initializeMap() {
       try {
         const response = await fetch("/api/operator/map-config");
         if (await redirectToLoginIfUnauthorized(response)) return;
-        const config = await response.json();
+        const config = await readJson(response, "Map configuration API");
         if (!response.ok) throw new Error(config.error || "Map configuration unavailable");
         map = L.map("map").setView([23.6686, 87.6963], 8);
         const tiles = L.tileLayer(config.tileUrl, {
@@ -189,7 +197,7 @@
       if (response.status !== 401) return false;
       try {
         const sessionResponse = await fetch("/api/operator/session");
-        if (sessionResponse.ok && !(await sessionResponse.json()).authenticated) {
+        if (sessionResponse.ok && !(await readJson(sessionResponse, "Operator session API")).authenticated) {
           window.location.replace("/");
         } else {
           $("conn").textContent = "The dashboard API rejected the request. Check the active operator session.";
@@ -205,7 +213,7 @@
         const response = await fetch(`/api/incidents/${id}/${actionName}`, { method: "POST" });
         if (await redirectToLoginIfUnauthorized(response)) return;
         if (!response.ok) throw new Error(await response.text());
-        const result = await response.json();
+        const result = await readJson(response, "Incident action API");
         upsert(result.incident);
       } catch (error) {
         alert("Action failed: " + error.message);
@@ -217,7 +225,7 @@
         const response = await fetch("/api/incidents");
         if (await redirectToLoginIfUnauthorized(response)) return;
         if (!response.ok) throw new Error("API returned " + response.status);
-        const result = await response.json();
+        const result = await readJson(response, "Incident list API");
         result.incidents.forEach(upsert);
         $("conn").textContent = "API connected · waiting for Android SOS events";
       } catch (error) {
@@ -232,7 +240,7 @@
       socket.disconnect();
       try {
         const response = await fetch("/api/operator/session");
-        if (response.ok && !(await response.json()).authenticated) {
+        if (response.ok && !(await readJson(response, "Operator session API")).authenticated) {
           window.location.replace("/");
           return;
         }
@@ -249,7 +257,7 @@
       try {
         const response = await fetch("/api/incidents/" + event.incidentId);
         if (await redirectToLoginIfUnauthorized(response)) return;
-        if (response.ok) upsert((await response.json()).incident);
+        if (response.ok) upsert((await readJson(response, "Incident API")).incident);
       } catch (error) {
         $("conn").textContent = "Could not refresh incident: " + error.message;
       }

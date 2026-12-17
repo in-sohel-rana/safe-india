@@ -321,6 +321,8 @@ app.post("/api/incidents/:id/close", requireSameOrigin, requireOperator, (req, r
   res.json({ incident: safeIncident(item) });
 });
 
+app.use("/api", (_req, res) => res.status(404).json({ error: "API route not found" }));
+
 const PUBLIC_DIR = path.join(__dirname, "public");
 app.get("/", (req, res) => {
   res.set("Cache-Control", "no-store");

@@ -7,6 +7,7 @@ This is a small Node.js API and live dashboard bridge for a controlled prototype
 - Pushes new incidents and location updates to the dashboard over Socket.IO.
 - Accepts recorded audio/video evidence uploads and shows uploaded files in the dashboard.
 - Protects the dashboard, incident reads/actions, uploaded media and Socket.IO with a single operator session for the prototype.
+- Uses MapTiler raster tiles for the dashboard map.
 
 ## Important distinctions
 - The API does not calculate or invent a user's location. The Android app must obtain a location fix and send its coordinates.
@@ -18,7 +19,7 @@ This is a small Node.js API and live dashboard bridge for a controlled prototype
 
 ## Run locally
 1. Install Node.js 20+.
-2. Copy `.env.example` to `.env`; set a long random `DEVICE_API_KEY`, an operator username, a bcrypt password hash, and a random `SESSION_SECRET` of at least 32 bytes.
+2. Copy `.env.example` to `.env`; set a long random `DEVICE_API_KEY`, an operator username, a bcrypt password hash, a random `SESSION_SECRET` of at least 32 bytes, and a MapTiler API key.
 3. Run `npm install`.
 4. Run `npm start`.
 5. For local HTTP testing, set `SESSION_COOKIE_SECURE=false`; then open `http://localhost:3000` and sign in. For deployment, use HTTPS and keep `SESSION_COOKIE_SECURE=true`.
@@ -32,6 +33,8 @@ unset OPERATOR_PASSWORD
 Copy the printed hash into `OPERATOR_PASSWORD_HASH` in `.env`, then remove any temporary password value. Generate the session key with `openssl rand -hex 32`. Never share these values or commit `.env`.
 
 The operator session is stored in process memory for this prototype. It is cleared on restart and is not suitable for multiple PM2 workers. Use a persistent session store before production. When HTTPS terminates at one trusted reverse proxy, set `TRUST_PROXY=1`; use `SESSION_COOKIE_SECURE=false` only for local HTTP testing.
+
+Create a MapTiler key in MapTiler Cloud, restrict it to the dashboard's exact website domain, and set it as `MAPTILER_API_KEY` in `.env`. The browser must use this key to request tiles, so domain restrictions are important. MapTiler raster tiles may require a plan that includes raster access. The dashboard displays MapTiler/OpenStreetMap attribution and the MapTiler logo.
 
 The Android phone and dashboard must be able to reach the same server. For a phone on the same Wi-Fi, use the computer's LAN IP, e.g. `http://192.168.1.20:3000`. Allow port 3000 through the computer firewall. Do not expose plain HTTP over the public internet. For remote tests, deploy behind HTTPS.
 

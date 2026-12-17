@@ -19,10 +19,12 @@ if (!OPERATOR_USERNAME || !/^\$2[aby]\$(1[0-4])\$[./A-Za-z0-9]{53}$/.test(OPERAT
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: process.env.CORS_ORIGIN || "*" } });
+const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
+const io = new Server(server, { cors: { origin: CORS_ORIGIN } });
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_COOKIE_NAME = "safeindia.operator.sid";
 const secureSessionCookie = process.env.SESSION_COOKIE_SECURE !== "false";
+const MAPTILER_API_KEY = process.env.MAPTILER_API_KEY || "";
 if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
 const sessionMiddleware = session({
   name: SESSION_COOKIE_NAME,
@@ -41,6 +43,7 @@ function socketHasSameOrigin(socket) {
   const request = socket.request;
   const origin = request.headers.origin;
   const host = request.headers.host;
+  if (origin && CORS_ORIGIN !== "*" && origin === CORS_ORIGIN) return true;
   const forwardedProtocol = process.env.TRUST_PROXY === "1"
     ? String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim()
     : "";
@@ -53,8 +56,9 @@ function socketHasSameOrigin(socket) {
   }
 }
 io.use((socket, next) => {
-  if (socketHasSameOrigin(socket) && socket.request.session && socket.request.session.operator) return next();
-  next(new Error("Unauthorized"));
+  if (!socketHasSameOrigin(socket)) return next(new Error("Socket origin rejected"));
+  if (!socket.request.session || !socket.request.session.operator) return next(new Error("Operator session required"));
+  next();
 });
 io.on("connection", socket => {
   const expiresAt = socket.request.session.cookie.expires;
@@ -70,7 +74,7 @@ const TWOFACTOR_TEMPLATE_ID = process.env.TWOFACTOR_TEMPLATE_ID || "";
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-app.use(cors({ origin: process.env.CORS_ORIGIN || "*" }));
+app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json({ limit: "1mb" }));
 app.use(sessionMiddleware);
 
@@ -85,8 +89,10 @@ function requireOperator(req, res, next) {
   next();
 }
 function requireSameOrigin(req, res, next) {
+  const origin = req.get("origin");
+  if (origin && CORS_ORIGIN !== "*" && origin === CORS_ORIGIN) return next();
   const expectedOrigin = `${req.protocol}://${req.get("host")}`;
-  if (!req.get("origin") || req.get("origin") !== expectedOrigin) {
+  if (!origin || origin !== expectedOrigin) {
     return res.status(403).json({ error: "Request origin is not allowed" });
   }
   next();
@@ -123,6 +129,15 @@ app.get("/api/operator/session", (req, res) => {
   res.json({
     authenticated: Boolean(req.session.operator),
     username: req.session.operator ? req.session.operator.username : null
+  });
+});
+app.get("/api/operator/map-config", requireOperator, (req, res) => {
+  if (!MAPTILER_API_KEY) {
+    return res.status(503).json({ error: "Configure MAPTILER_API_KEY to enable dashboard map tiles." });
+  }
+  res.json({
+    tileUrl: `https://api.maptiler.com/maps/streets-v4/256/{z}/{x}/{y}.png?key=${encodeURIComponent(MAPTILER_API_KEY)}`,
+    attribution: '&copy; <a href="https://www.maptiler.com/copyright/">MapTiler</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
   });
 });
 app.post("/api/operator/login", requireSameOrigin, async (req, res) => {

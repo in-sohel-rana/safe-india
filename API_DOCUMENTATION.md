@@ -3,7 +3,7 @@
 Version: 1.1  
 Purpose: Controlled prototype integration guide  
 Backend: Node.js + Express + Socket.IO  
-Map: Leaflet + OpenStreetMap  
+Map: Leaflet + MapTiler raster maps (OpenStreetMap contributors)
 SMS: 2Factor adapter (account-specific request verification required)  
 Live media: WebRTC using a media server such as LiveKit (recommended integration path)
 
@@ -52,6 +52,7 @@ Operator dashboard:
 - Configure `OPERATOR_USERNAME`, a bcrypt `OPERATOR_PASSWORD_HASH`, and a random `SESSION_SECRET` of at least 32 bytes.
 - `POST /api/operator/login` starts an HTTP-only, same-site session; `POST /api/operator/logout` ends it.
 - Dashboard pages, incident reads and actions, uploaded media, and Socket.IO connections require an operator session.
+- Map tile configuration is returned only to an authenticated operator; `MAPTILER_API_KEY` must be restricted to the dashboard domain in MapTiler Cloud.
 - Device write routes continue to use `X-API-Key` separately.
 - Sessions are in process memory for this prototype and are cleared on restart. Do not use multiple PM2 workers or treat this as production-ready.
 

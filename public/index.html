@@ -143,7 +143,7 @@
     let alarmSoundEnabled = false;
     let alarmAudioContext = null;
     let socketHasConnected = false;
-    const socket = io();
+    const socket = io({ transports: ["polling"] });
 
     async function readJson(response, endpoint) {
       const contentType = response.headers.get("content-type") || "";
@@ -413,7 +413,7 @@
     }
 
     socket.on("connect", () => {
-      $("conn").textContent = "Realtime connection active · waiting for SOS";
+      $("conn").textContent = "Realtime connection active · long polling";
       if (socketHasConnected) load();
       socketHasConnected = true;
     });

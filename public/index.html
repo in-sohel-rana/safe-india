@@ -32,12 +32,21 @@
     .pill { padding: 4px 7px; border-radius: 20px; background: #fff0f1; color: #d52d49; font-size: 10px; }
     .detail { font-size: 12px; line-height: 1.7; }
     .media { display: block; width: 100%; max-width: 100%; max-height: 250px; margin: 8px 0; border-radius: 8px; background: #101b3b; }
-    dialog { width: min(720px, calc(100% - 32px)); max-height: 85vh; padding: 0; border: 1px solid #dfe5ef; border-radius: 14px; color: #17213b; box-shadow: 0 18px 60px #101b3b44; }
+    dialog { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); padding: 0; border: 1px solid #dfe5ef; border-radius: 14px; color: #17213b; box-shadow: 0 18px 60px #101b3b44; }
+    dialog[open] { display: flex; flex-direction: column; }
     dialog::backdrop { background: #101b3b99; }
-    .dialog-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e5eaf2; }
+    .dialog-head { display: flex; flex-shrink: 0; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e5eaf2; }
     .dialog-head h2 { margin: 0; font-size: 17px; }
     .dialog-close { padding: 5px 10px; background: #edf1f7; color: #17213b; font-size: 20px; }
-    .dialog-content { max-height: calc(85vh - 54px); padding: 16px; overflow-y: auto; }
+    .dialog-content { min-height: 0; padding: 16px; overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+    .dialog-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+    .closed-note { padding: 10px; border-radius: 8px; background: #f0f3f8; color: #526078; }
+    .alert-popup { position: fixed; z-index: 2000; right: 20px; bottom: 20px; display: flex; align-items: center; gap: 12px; width: min(440px, calc(100vw - 40px)); padding: 14px; border: 1px solid #efb4bc; border-left: 5px solid #d52d49; border-radius: 12px; background: white; box-shadow: 0 10px 35px #101b3b33; }
+    .alert-popup[hidden] { display: none; }
+    .alert-popup strong { display: block; color: #a71f36; }
+    .alert-popup p { margin: 4px 0 0; color: #46516a; font-size: 12px; overflow-wrap: anywhere; }
+    .alert-popup button { flex-shrink: 0; padding: 8px 10px; background: #eaf3ff; color: #1757a6; }
+    .alert-popup .alert-dismiss { padding: 4px 8px; background: transparent; color: #526078; font-size: 18px; }
     .map-error { position: absolute; z-index: 1000; top: 50%; left: 50%; width: min(90%, 420px); padding: 14px; transform: translate(-50%, -50%); border-radius: 8px; background: white; color: #8a3030; text-align: center; box-shadow: 0 2px 12px #17213b33; }
     .maptiler-logo img { display: block; width: 80px; padding: 3px; background: white; }
     .empty { padding: 18px 0; color: #7b8498; font-size: 12px; }
@@ -47,6 +56,18 @@
       .grid { grid-template-columns: 1fr; }
       #map { height: 55vh; }
       .stats { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 600px) {
+      header { gap: 8px; padding: 13px 14px; font-size: 15px; }
+      .wrap { padding: 10px; }
+      .stats { gap: 6px; }
+      .stat { padding: 9px; }
+      .stat b { font-size: 19px; }
+      dialog { width: calc(100vw - 16px); max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); border-radius: 12px; }
+      .dialog-head { padding: 10px 12px; }
+      .dialog-content { padding: 12px; }
+      .alert-popup { right: 8px; bottom: 8px; width: calc(100vw - 16px); gap: 8px; padding: 11px; }
+      .alert-popup button { padding: 8px; }
     }
   </style>
 </head>
@@ -89,6 +110,14 @@
     </div>
     <div id="detail" class="dialog-content empty">Select an incident pin or list item.</div>
   </dialog>
+  <div id="alertPopup" class="alert-popup" role="status" aria-live="assertive" hidden>
+    <div>
+      <strong id="alertTitle"></strong>
+      <p id="alertMessage"></p>
+    </div>
+    <button id="alertView" type="button">View incident</button>
+    <button id="alertDismiss" class="alert-dismiss" type="button" aria-label="Dismiss notification">&times;</button>
+  </div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/socket.io/socket.io.js"></script>
   <script>
@@ -97,6 +126,7 @@
     const markers = new Map();
     const items = new Map();
     let selected = null;
+    let alertIncidentId = null;
     const socket = io();
 
     async function readJson(response, endpoint) {
@@ -187,6 +217,14 @@
     }
 
     function addOrUpdateMarker(incident) {
+      if (incident.status === "closed") {
+        const marker = markers.get(incident.id);
+        if (marker) {
+          marker.remove();
+          markers.delete(incident.id);
+        }
+        return;
+      }
       if (!map) return;
       const coordinates = [incident.latitude, incident.longitude];
       if (markers.has(incident.id)) {
@@ -210,9 +248,9 @@
       selected = id;
       const incident = items.get(id);
       if (!incident) return;
-      if (map) {
+      if (map && markers.has(id)) {
         map.flyTo([incident.latitude, incident.longitude], 16);
-        markers.get(id)?.openPopup();
+        markers.get(id).openPopup();
       }
       showDetail(incident);
     }
@@ -224,12 +262,33 @@
 
     function renderDetail(incident) {
       const media = incident.media || [];
-      $("detail").innerHTML = `<h3>${escapeHtml(incident.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(incident.id)}<br><b>Phone:</b> ${escapeHtml(incident.phone || "Not supplied")}<br><b>Trigger:</b> ${escapeHtml(incident.triggerType)}<br><b>Status:</b> ${escapeHtml(incident.status)}<br><b>Coordinates:</b> ${Number(incident.latitude).toFixed(6)}, ${Number(incident.longitude).toFixed(6)}<br><b>Accuracy:</b> ${incident.accuracy ?? "Unknown"} m<br><b>Address:</b> ${escapeHtml(incident.address || "Address not supplied")}<br><b>Updated:</b> ${new Date(incident.updatedAt).toLocaleString()}</div><button class="smallbtn" onclick="action('${incident.id}','acknowledge')">Acknowledge</button><button class="smallbtn" onclick="action('${incident.id}','close')">Close incident</button><h4>Trusted-contact SMS (${(incident.sms || []).length})</h4>${(incident.sms || []).map(sms => `<div class="muted">${escapeHtml(sms.phone)} · ${escapeHtml(sms.status)}</div>`).join("") || '<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length ? media.map(mediaHtml).join("") : '<div class="empty">No evidence uploaded yet.</div>'}`;
+      const actions = incident.status === "closed"
+        ? '<p class="closed-note">This incident is closed. Its map marker has been removed.</p>'
+        : `<div class="dialog-actions"><button class="smallbtn" onclick="action('${incident.id}','acknowledge')">Acknowledge</button><button class="smallbtn" onclick="action('${incident.id}','close')">Close incident</button></div>`;
+      $("detail").innerHTML = `<h3>${escapeHtml(incident.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(incident.id)}<br><b>Phone:</b> ${escapeHtml(incident.phone || "Not supplied")}<br><b>Trigger:</b> ${escapeHtml(incident.triggerType)}<br><b>Status:</b> ${escapeHtml(incident.status)}<br><b>Coordinates:</b> ${Number(incident.latitude).toFixed(6)}, ${Number(incident.longitude).toFixed(6)}<br><b>Accuracy:</b> ${incident.accuracy ?? "Unknown"} m<br><b>Address:</b> ${escapeHtml(incident.address || "Address not supplied")}<br><b>Updated:</b> ${new Date(incident.updatedAt).toLocaleString()}</div>${actions}<h4>Trusted-contact SMS (${(incident.sms || []).length})</h4>${(incident.sms || []).map(sms => `<div class="muted">${escapeHtml(sms.phone)} · ${escapeHtml(sms.status)}</div>`).join("") || '<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length ? media.map(mediaHtml).join("") : '<div class="empty">No evidence uploaded yet.</div>'}`;
+    }
+
+    function showNotification(title, message, incidentId = null) {
+      $("alertTitle").textContent = title;
+      $("alertMessage").textContent = message;
+      alertIncidentId = incidentId;
+      $("alertView").hidden = !incidentId;
+      $("alertPopup").hidden = false;
+    }
+
+    function dismissNotification() {
+      $("alertPopup").hidden = true;
+      alertIncidentId = null;
     }
 
     $("closeDetail").addEventListener("click", () => $("detailDialog").close());
     $("detailDialog").addEventListener("click", event => {
       if (event.target === $("detailDialog")) $("detailDialog").close();
+    });
+    $("alertDismiss").addEventListener("click", dismissNotification);
+    $("alertView").addEventListener("click", () => {
+      if (alertIncidentId && items.has(alertIncidentId)) select(alertIncidentId);
+      dismissNotification();
     });
 
     async function redirectToLoginIfUnauthorized(response) {
@@ -254,6 +313,9 @@
         if (!response.ok) throw new Error(await response.text());
         const result = await readJson(response, "Incident action API");
         upsert(result.incident);
+        if (actionName === "close") {
+          showNotification("Incident closed", `${result.incident.name} is closed. Its map pin was removed; the incident remains in closed history.`);
+        }
       } catch (error) {
         alert("Action failed: " + error.message);
       }
@@ -289,7 +351,10 @@
       }
       $("conn").textContent = "Realtime connection denied. Check CORS_ORIGIN matches this dashboard's HTTPS origin and TRUST_PROXY is set correctly.";
     });
-    socket.on("incident:created", upsert);
+    socket.on("incident:created", incident => {
+      upsert(incident);
+      showNotification("SOS alarm triggered", `${incident.name} · ${incident.id}`, incident.id);
+    });
     socket.on("incident:location", upsert);
     socket.on("incident:updated", upsert);
     socket.on("incident:media", async event => {

@@ -169,6 +169,8 @@ The API uses server-side environment variables:
 
 The trusted contact list must have been verified and stored with the incident. Confirm the precise API request schema, authentication header, DLT sender and approved template against your 2Factor account before live SMS. API acceptance is not the same as handset delivery; use delivery reports/webhooks.
 
+Each response is marked `submitted` only when the HTTP response succeeds and 2Factor returns an explicit recognized success status. Failure details, HTTP status, and provider response are saved in the incident and shown in the operator dashboard. Configure each `.env` entry as `NAME=value`; use the 2Factor API key from its dashboard, not the device API key.
+
 ### 3.6 Read incidents
 
 - `GET /api/incidents`

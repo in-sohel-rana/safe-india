@@ -41,6 +41,10 @@
     .dialog-content { min-height: 0; padding: 16px; overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
     .dialog-actions { display: flex; flex-wrap: wrap; gap: 4px; }
     .closed-note { padding: 10px; border-radius: 8px; background: #f0f3f8; color: #526078; }
+    .sms-entry { margin: 8px 0; padding: 9px; border: 1px solid #e8edf4; border-radius: 8px; overflow-wrap: anywhere; }
+    .sms-entry .sms-error { color: #a71f36; font-size: 12px; }
+    .sms-entry details { margin-top: 5px; font-size: 11px; }
+    .sms-entry pre { max-height: 180px; margin: 5px 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
     .alert-popup { position: fixed; z-index: 2000; right: 20px; bottom: 20px; display: flex; align-items: center; gap: 12px; width: min(440px, calc(100vw - 40px)); padding: 14px; border: 1px solid #efb4bc; border-left: 5px solid #d52d49; border-radius: 12px; background: white; box-shadow: 0 10px 35px #101b3b33; }
     .alert-popup[hidden] { display: none; }
     .alert-popup strong { display: block; color: #a71f36; }
@@ -262,10 +266,21 @@
 
     function renderDetail(incident) {
       const media = incident.media || [];
+      const smsEntries = (incident.sms || []).map(sms => {
+        const providerResponse = sms.providerResponse == null
+          ? ""
+          : typeof sms.providerResponse === "string" ? sms.providerResponse : JSON.stringify(sms.providerResponse);
+        const httpStatus = sms.httpStatus == null ? "" : `<div class="muted">HTTP ${escapeHtml(sms.httpStatus)}</div>`;
+        const error = sms.error ? `<div class="sms-error">${escapeHtml(sms.error)}</div>` : "";
+        const provider = providerResponse
+          ? `<details><summary>Provider response</summary><pre>${escapeHtml(providerResponse)}</pre></details>`
+          : "";
+        return `<div class="sms-entry"><b>${escapeHtml(sms.phone)}</b> · ${escapeHtml(sms.status)}${httpStatus}${error}${provider}</div>`;
+      }).join("");
       const actions = incident.status === "closed"
         ? '<p class="closed-note">This incident is closed. Its map marker has been removed.</p>'
         : `<div class="dialog-actions"><button class="smallbtn" onclick="action('${incident.id}','acknowledge')">Acknowledge</button><button class="smallbtn" onclick="action('${incident.id}','close')">Close incident</button></div>`;
-      $("detail").innerHTML = `<h3>${escapeHtml(incident.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(incident.id)}<br><b>Phone:</b> ${escapeHtml(incident.phone || "Not supplied")}<br><b>Trigger:</b> ${escapeHtml(incident.triggerType)}<br><b>Status:</b> ${escapeHtml(incident.status)}<br><b>Coordinates:</b> ${Number(incident.latitude).toFixed(6)}, ${Number(incident.longitude).toFixed(6)}<br><b>Accuracy:</b> ${incident.accuracy ?? "Unknown"} m<br><b>Address:</b> ${escapeHtml(incident.address || "Address not supplied")}<br><b>Updated:</b> ${new Date(incident.updatedAt).toLocaleString()}</div>${actions}<h4>Trusted-contact SMS (${(incident.sms || []).length})</h4>${(incident.sms || []).map(sms => `<div class="muted">${escapeHtml(sms.phone)} · ${escapeHtml(sms.status)}</div>`).join("") || '<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length ? media.map(mediaHtml).join("") : '<div class="empty">No evidence uploaded yet.</div>'}`;
+      $("detail").innerHTML = `<h3>${escapeHtml(incident.name)}</h3><div class="detail"><b>Incident:</b> ${escapeHtml(incident.id)}<br><b>Phone:</b> ${escapeHtml(incident.phone || "Not supplied")}<br><b>Trigger:</b> ${escapeHtml(incident.triggerType)}<br><b>Status:</b> ${escapeHtml(incident.status)}<br><b>Coordinates:</b> ${Number(incident.latitude).toFixed(6)}, ${Number(incident.longitude).toFixed(6)}<br><b>Accuracy:</b> ${incident.accuracy ?? "Unknown"} m<br><b>Address:</b> ${escapeHtml(incident.address || "Address not supplied")}<br><b>Updated:</b> ${new Date(incident.updatedAt).toLocaleString()}</div>${actions}<h4>Trusted-contact SMS (${(incident.sms || []).length})</h4>${smsEntries || '<div class="empty">No SMS submissions recorded.</div>'}<h4>Uploaded audio / video evidence (${media.length})</h4>${media.length ? media.map(mediaHtml).join("") : '<div class="empty">No evidence uploaded yet.</div>'}`;
     }
 
     function showNotification(title, message, incidentId = null) {
@@ -357,15 +372,18 @@
     });
     socket.on("incident:location", upsert);
     socket.on("incident:updated", upsert);
-    socket.on("incident:media", async event => {
+    async function refreshIncident(incidentId, failureMessage) {
       try {
-        const response = await fetch("/api/incidents/" + event.incidentId);
+        const response = await fetch("/api/incidents/" + incidentId);
         if (await redirectToLoginIfUnauthorized(response)) return;
-        if (response.ok) upsert((await readJson(response, "Incident API")).incident);
+        if (!response.ok) throw new Error("API returned " + response.status);
+        upsert((await readJson(response, "Incident API")).incident);
       } catch (error) {
-        $("conn").textContent = "Could not refresh incident: " + error.message;
+        $("conn").textContent = failureMessage + ": " + error.message;
       }
-    });
+    }
+    socket.on("incident:media", event => refreshIncident(event.incidentId, "Could not refresh incident"));
+    socket.on("incident:sms", event => refreshIncident(event.incidentId, "Could not refresh SMS status"));
 
     $("logout").addEventListener("click", async () => {
       try {

@@ -14,6 +14,7 @@ const { promisify } = require("util");
 const execFileAsync = promisify(execFile);
 const { Server } = require("socket.io");
 const db = require("./config/database");
+const { parseTwoFactorResponse } = require("./lib/twofactor-response");
 
 const OPERATOR_USERNAME = process.env.OPERATOR_USERNAME || "";
 const OPERATOR_PASSWORD_HASH = process.env.OPERATOR_PASSWORD_HASH || "";
@@ -345,10 +346,7 @@ app.post("/api/incidents/:id/notify-contacts", deviceAuth, async (req, res) => {
           body: JSON.stringify(payload)
         });
         const raw = await response.text();
-        let provider;
-        try { provider = JSON.parse(raw); } catch { provider = { raw: raw.slice(0, 500) }; }
-        const ok = response.ok && !/^(failed|error)$/i.test(String(provider.status || ""));
-        result = { phone: contact.phone, status: ok ? "submitted" : "failed", httpStatus: response.status, providerResponse: provider };
+        result = { phone: contact.phone, ...parseTwoFactorResponse(response.status, raw) };
       } catch (error) {
         result = { phone: contact.phone, status: "failed", error: error.message };
       }

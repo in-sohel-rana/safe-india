@@ -84,6 +84,9 @@ Supported MIME types start with `audio/` or `video/`.
 - `incident:location`
 - `incident:media`
 - `incident:updated`
+- `incident:sms`
+
+The dashboard reconnects automatically after temporary Socket.IO failures and updates incidents without a page reload. Click **Enable alarm sound** once after opening the dashboard; browsers require a user gesture before playing SOS sounds. The visual alert still appears if sound is disabled.
 
 ## Android integration outline (Kotlin)
 Use Android's fused location provider to obtain a location fix after the user activates SOS. Send the JSON to `POST /api/incidents` with `X-API-Key`. On success, store the returned incident ID securely for the active session. Upload completed audio/video files to `/media` using multipart field `file`. Do not assume background camera capture is allowed: follow foreground-service and runtime-permission rules, show persistent recording indication and stop on user cancellation/incident completion.

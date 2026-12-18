@@ -68,6 +68,8 @@ io.on("connection", socket => {
   socket.on("disconnect", () => clearTimeout(timeout));
 });
 const API_KEY = process.env.DEVICE_API_KEY || "";
+console.log("Device API key configured:", Boolean(API_KEY));
+console.log("Device API key length:", API_KEY.length);
 if (!API_KEY || API_KEY === "dev-only-change-me") {
   throw new Error("Configure a strong DEVICE_API_KEY in .env before starting Safe India API.");
 }
